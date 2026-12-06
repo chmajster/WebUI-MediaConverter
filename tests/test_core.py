@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import socket
 import subprocess
@@ -132,6 +133,88 @@ async def test_real_conversions_queue_and_frames(sample, binaries, tmp_path):
     assert float(probe(jobs[6]['output'], binaries[1])['format']['duration']) > 3
     assert sample.is_file()
     await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_extract_subtitle_tracks(subtitled_movie, sample, binaries, tmp_path):
+    info = probe(subtitled_movie, binaries[1])
+    first, second = streams(info, 'subtitle')
+    assert (first['codec_name'], second['codec_name']) == ('subrip', 'ass')
+    manager = JobManager(Store(tmp_path / 'state.sqlite'), tmp_path / 'data',
+                         *binaries, encoder_names(binaries[0]), {})
+    common = {'sources': [str(subtitled_movie)], 'output_dir': str(tmp_path), 'operation': 'subtitles'}
+    existing = tmp_path / f'{subtitled_movie.stem}_napisy_{first["index"]}.srt'
+    existing.write_text('nie nadpisuj', encoding='utf-8')
+    specs = [ConversionSpec(**common, format='srt', subtitle_stream=first['index']),
+             ConversionSpec(**common, format='vtt', subtitle_stream=second['index']),
+             ConversionSpec(**common, format='mks', subtitle_stream=second['index']),
+             ConversionSpec(**common, format='ass', subtitle_stream=first['index'])]
+    try:
+        jobs = [await manager.add(spec) for spec in specs]
+        await wait_for(manager, jobs)
+        assert all(job['status'] == 'completed' for job in jobs), [(j['error'], j['logs']) for j in jobs]
+        assert existing.read_text(encoding='utf-8') == 'nie nadpisuj'
+        assert 'Zażółć gęślą jaźń' in Path(jobs[0]['output']).read_text(encoding='utf-8-sig')
+        assert '00:00:00,100 --> 00:00:01,200' in Path(jobs[0]['output']).read_text(encoding='utf-8-sig')
+        assert 'Hello world' in Path(jobs[1]['output']).read_text(encoding='utf-8-sig')
+        assert 'Zażółć' not in Path(jobs[1]['output']).read_text(encoding='utf-8-sig')
+        copied = probe(jobs[2]['output'], binaries[1])
+        assert [s['codec_name'] for s in streams(copied, 'subtitle')] == ['ass']
+        assert not streams(copied, 'video') and not streams(copied, 'audio')
+        assert streams(copied, 'subtitle')[0]['tags']['language'] == 'eng'
+        assert 'Zażółć gęślą jaźń' in Path(jobs[3]['output']).read_text(encoding='utf-8-sig')
+        assert subtitled_movie.is_file()
+        with pytest.raises(ValueError, match='ścieżki napisów'):
+            await manager.prepare(ConversionSpec(**{**common, 'sources': [str(sample)]}, format='srt', subtitle_stream=2))
+        with pytest.raises(ValueError, match='ścieżki napisów'):
+            await manager.prepare(ConversionSpec(**common, format='srt', subtitle_stream=999))
+    finally:
+        await manager.shutdown()
+
+
+def test_subtitle_format_validation_for_bitmap_tracks(sample, binaries, tmp_path):
+    common = {'sources': [str(sample)], 'output_dir': str(tmp_path), 'operation': 'subtitles', 'subtitle_stream': 7}
+    image_subtitle = {'streams': [{'index': 7, 'codec_type': 'subtitle', 'codec_name': 'hdmv_pgs_subtitle'}]}
+    spec = ConversionSpec(**common, format='mks')
+    command, _ = build_command(binaries[0], spec, [image_subtitle], tmp_path / 'out.mks', set(), {})
+    assert command[command.index('-map') + 1] == '0:7'
+    assert command[command.index('-c:s') + 1] == 'copy'
+    assert command[command.index('-f') + 1] == 'matroska'
+    with pytest.raises(ValueError, match='OCR'):
+        build_command(binaries[0], ConversionSpec(**common, format='srt'), [image_subtitle], tmp_path / 'out.srt', set(), {})
+    unsupported = {'streams': [{'index': 7, 'codec_type': 'subtitle', 'codec_name': 'mov_text'}]}
+    with pytest.raises(ValueError, match='nie można skopiować'):
+        build_command(binaries[0], spec, [unsupported], tmp_path / 'out.mks', set(), {})
+    with pytest.raises(ValidationError, match='Wybierz ścieżkę napisów'):
+        ConversionSpec(**{**common, 'subtitle_stream': None}, format='srt')
+
+
+@pytest.mark.asyncio
+async def test_extract_real_bitmap_subtitles(bitmap_subtitled_movie, binaries, tmp_path):
+    source_info = probe(bitmap_subtitled_movie, binaries[1])
+    subtitle = streams(source_info, 'subtitle')[0]
+    assert subtitle['codec_name'] == 'hdmv_pgs_subtitle'
+    manager = JobManager(Store(tmp_path / 'state.sqlite'), tmp_path / 'data', *binaries, set(), {})
+    spec = ConversionSpec(sources=[str(bitmap_subtitled_movie)], output_dir=str(tmp_path),
+                          operation='subtitles', format='mks', subtitle_stream=subtitle['index'])
+
+    def packets(path):
+        result = subprocess.run([binaries[1], '-v', 'error', '-select_streams', 's:0', '-show_packets',
+                                 '-show_data_hash', 'sha256', '-show_entries', 'packet=pts_time,data_hash',
+                                 '-of', 'json', str(path)], check=True, capture_output=True, timeout=30)
+        return json.loads(result.stdout)['packets']
+
+    try:
+        job = await manager.add(spec)
+        await wait_for(manager, [job])
+        assert job['status'] == 'completed', (job['error'], job['logs'])
+        output = probe(job['output'], binaries[1])
+        assert streams(output, 'subtitle')[0]['codec_name'] == 'hdmv_pgs_subtitle'
+        assert streams(output, 'subtitle')[0]['tags']['language'] == 'jpn'
+        assert not streams(output, 'video') and not streams(output, 'audio')
+        assert packets(bitmap_subtitled_movie) == packets(job['output'])
+    finally:
+        await manager.shutdown()
 
 
 def test_remote_playlist_does_not_access_network(binaries, tmp_path):

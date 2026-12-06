@@ -109,10 +109,13 @@ def find_element(elements, label, event=None):
 
 
 def test_all_views_and_origin_protection(server):
-    for page in ('dashboard', 'video', 'audio', 'extract', 'tools', 'batch', 'queue', 'history', 'settings'):
+    for page in ('dashboard', 'video', 'audio', 'extract', 'subtitles', 'tools', 'batch', 'queue', 'history', 'settings'):
         content, headers = read_page(f'{server}/?page={page}')
         assert 'MediaConverter' in content and 'Server error' not in content
         assert headers['X-Frame-Options'] == 'DENY'
+        if page in ('video', 'audio', 'extract', 'subtitles', 'tools', 'batch'):
+            assert any(isinstance(element, dict) and element.get('text') == 'Zapisz w folderze pliku wejściowego'
+                       for element in elements_from_page(content).values())
     request = urllib.request.Request(server, headers={'Origin': 'https://example.org'})
     with pytest.raises(urllib.error.HTTPError) as error:
         urllib.request.urlopen(request)
@@ -242,6 +245,301 @@ async def test_websocket_origin_and_actual_ui_conversion(server, sample, tmp_pat
         assert len(list(tmp_path.glob('*_konwersja*.mp4'))) == 2
     finally:
         await sio.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_subtitle_extraction_ui(server, subtitled_movie, bitmap_subtitled_movie, sample, tmp_path):
+    page, _ = await asyncio.to_thread(read_page, server + '/?page=subtitles')
+    elements = elements_from_page(page)
+    client_id = re.search(r"'client_id': '([^']+)'", page).group(1)
+    sio = socketio.AsyncClient(reconnection=False)
+
+    @sio.on('update')
+    async def on_update(data):
+        for key, value in data.items():
+            if key == '_id': continue
+            if value is None: elements.pop(str(key), None)
+            else: elements[str(key)] = value
+
+    await sio.connect(server + '?client_id=' + client_id, socketio_path='/_nicegui_ws/socket.io',
+                      transports=['websocket'], headers={'Origin': server})
+    try:
+        assert await sio.call('handshake', {'client_id': client_id, 'document_id': uuid.uuid4().hex,
+                                            'tab_id': uuid.uuid4().hex, 'next_message_id': 0}, timeout=10)
+
+        async def event(label, kind, value=None):
+            if label.startswith('#'):
+                element_id, checkbox = track_element(label)
+                handler = next(e for e in checkbox['events'] if e['type'] == kind)
+            else:
+                element_id, handler = find_element(elements, label, kind)
+            args = [] if kind == 'click' else [json.dumps(value)]
+            await sio.emit('event', {'client_id': client_id, 'id': element_id,
+                                     'listener_id': handler['listener_id'], 'args': args})
+
+        def track_element(label):
+            return next((int(k), v) for k, v in elements.items() if isinstance(v, dict)
+                        and v.get('tag') == 'q-checkbox' and v.get('text') == label)
+
+        async def wait_until(predicate):
+            async with asyncio.timeout(30):
+                while not predicate(): await asyncio.sleep(.05)
+
+        await event('Pełne ścieżki — każda w osobnym wierszu', 'update:value', str(subtitled_movie))
+        await event('Dodaj ścieżki', 'click')
+        await wait_until(lambda: any(isinstance(v, dict) and v.get('text') == subtitled_movie.name for v in elements.values()))
+        await wait_until(lambda: any(isinstance(v, dict) and v.get('text') == '#2 · pol · subrip'
+                                     for v in elements.values()))
+        assert track_element('#2 · pol · subrip')[1]['props']['model-value'] is True
+        assert track_element('#3 · eng · ass')[1]['props']['model-value'] is True
+        await event('#2 · pol · subrip', 'update:modelValue', False)
+        await wait_until(lambda: track_element('#2 · pol · subrip')[1]['props']['model-value'] is False)
+
+        # Refreshing the file list keeps the selected tracks and reports files without subtitles.
+        await event('Pełne ścieżki — każda w osobnym wierszu', 'update:value', f'{sample}\n{bitmap_subtitled_movie}')
+        await event('Dodaj ścieżki', 'click')
+        await wait_until(lambda: any(isinstance(v, dict) and v.get('text') == 'Brak osadzonych napisów — plik zostanie pominięty.'
+                                     for v in elements.values()))
+        await wait_until(lambda: any(isinstance(v, dict) and v.get('text') == '#2 · jpn · hdmv_pgs_subtitle'
+                                     for v in elements.values()))
+        assert track_element('#2 · pol · subrip')[1]['props']['model-value'] is False
+        assert track_element('#3 · eng · ass')[1]['props']['model-value'] is True
+        assert track_element('#2 · jpn · hdmv_pgs_subtitle')[1]['props']['model-value'] is True
+        await event('Folder wynikowy', 'update:value', str(tmp_path))
+        await event('Wyodrębnij zaznaczone', 'click')
+        await wait_until(lambda: sum(isinstance(v, dict) and v.get('text') == 'Zakończono' for v in elements.values()) == 2)
+        outputs = list(tmp_path.glob('*_napisy_*.srt'))
+        assert len(outputs) == 1 and '_napisy_3' in outputs[0].name
+        assert 'Hello world' in outputs[0].read_text(encoding='utf-8-sig')
+        assert len(list(tmp_path.glob('*_napisy_2.mks'))) == 1
+    finally:
+        await sio.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_subtitles_can_be_saved_next_to_each_original(server, subtitled_movie, tmp_path):
+    first_dir, second_dir = tmp_path / 'pierwszy folder', tmp_path / 'drugi folder'
+    first_dir.mkdir()
+    second_dir.mkdir()
+    first, second = first_dir / 'pierwszy.mkv', second_dir / 'drugi.mkv'
+    shutil.copyfile(subtitled_movie, first)
+    shutil.copyfile(subtitled_movie, second)
+
+    page, _ = await asyncio.to_thread(read_page, server + '/?page=subtitles')
+    elements = elements_from_page(page)
+    client_id = re.search(r"'client_id': '([^']+)'", page).group(1)
+    sio = socketio.AsyncClient(reconnection=False)
+    notifications = []
+
+    @sio.on('update')
+    async def on_update(data):
+        for key, value in data.items():
+            if key == '_id': continue
+            if value is None: elements.pop(str(key), None)
+            else: elements[str(key)] = value
+
+    @sio.on('notify')
+    async def on_notify(data):
+        notifications.append(data)
+
+    await sio.connect(server + '?client_id=' + client_id, socketio_path='/_nicegui_ws/socket.io',
+                      transports=['websocket'], headers={'Origin': server})
+    try:
+        assert await sio.call('handshake', {'client_id': client_id, 'document_id': uuid.uuid4().hex,
+                                            'tab_id': uuid.uuid4().hex, 'next_message_id': 0}, timeout=10)
+
+        async def event(label, kind, value=None):
+            if label == 'Zapisz w folderze pliku wejściowego':
+                element_id, element = next((int(k), v) for k, v in elements.items() if isinstance(v, dict)
+                                           and v.get('tag') == 'q-checkbox' and v.get('text') == label)
+                handler = next(e for e in element['events'] if e['type'] == kind)
+            else:
+                element_id, handler = find_element(elements, label, kind)
+            args = [] if kind == 'click' else [json.dumps(value)]
+            await sio.emit('event', {'client_id': client_id, 'id': element_id,
+                                     'listener_id': handler['listener_id'], 'args': args})
+
+        async def wait_until(predicate):
+            async with asyncio.timeout(30):
+                while not predicate(): await asyncio.sleep(.05)
+
+        def displayed(text):
+            return any(isinstance(value, dict) and value.get('text') == text for value in elements.values())
+
+        await event('Folder wynikowy', 'update:value', str(tmp_path))
+        await event('Zapisz w folderze pliku wejściowego', 'update:modelValue', True)
+        await wait_until(lambda: find_element(elements, 'Folder wynikowy')[1]['props'].get('disable') is True)
+        await event('Zapisz w folderze pliku wejściowego', 'update:modelValue', False)
+        await wait_until(lambda: find_element(elements, 'Folder wynikowy')[1]['props'].get('disable') is False)
+        assert find_element(elements, 'Folder wynikowy')[1]['props']['value'] == str(tmp_path)
+        await event('Zapisz w folderze pliku wejściowego', 'update:modelValue', True)
+        await wait_until(lambda: find_element(elements, 'Folder wynikowy')[1]['props'].get('disable') is True)
+
+        await event('Pełne ścieżki — każda w osobnym wierszu', 'update:value', f'{first}\n{second}')
+        await event('Dodaj ścieżki', 'click')
+        await wait_until(lambda: displayed(first.name) and displayed(second.name))
+
+        # A browser upload has no original path and must not write results into the cleaned upload directory.
+        upload_url = next(v['props']['url'] for v in elements.values()
+                          if isinstance(v, dict) and '/upload/' in v.get('props', {}).get('url', ''))
+        async with httpx.AsyncClient() as client:
+            with first.open('rb') as source:
+                response = await client.post(server + upload_url, files={'file': ('przeslany.mkv', source, 'video/x-matroska')},
+                                             headers={'Origin': server})
+        assert response.status_code == 200
+        await wait_until(lambda: displayed('przeslany.mkv'))
+        await event('Wyodrębnij zaznaczone', 'click')
+        await wait_until(lambda: any('Nie można ustalić oryginalnego folderu' in n.get('message', '') for n in notifications))
+        assert not list(first_dir.glob('*.srt')) and not list(second_dir.glob('*.srt'))
+
+        await event('Wyczyść', 'click')
+        await wait_until(lambda: not displayed('przeslany.mkv') and not displayed(first.name))
+        await event('Dodaj ścieżki', 'click')
+        await wait_until(lambda: displayed(first.name) and displayed(second.name))
+        await event('Podgląd komendy', 'click')
+        await wait_until(lambda: displayed('Podgląd polecenia FFmpeg'))
+        assert any(str(first_dir / 'podglad.srt') in v.get('text', '') for v in elements.values() if isinstance(v, dict))
+        await event('Zamknij', 'click')
+        await event('Wyodrębnij zaznaczone', 'click')
+        await wait_until(lambda: sum(isinstance(v, dict) and v.get('text') == 'Zakończono' for v in elements.values()) == 4)
+
+        for directory, stem in ((first_dir, 'pierwszy'), (second_dir, 'drugi')):
+            assert 'Zażółć gęślą jaźń' in (directory / f'{stem}_napisy_2.srt').read_text(encoding='utf-8-sig')
+            assert 'Hello world' in (directory / f'{stem}_napisy_3.srt').read_text(encoding='utf-8-sig')
+        assert not list(tmp_path.glob('*_napisy_*.srt'))
+    finally:
+        await sio.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_batch_conversion_saves_each_file_next_to_original(server, sample, tmp_path):
+    first_dir, second_dir = tmp_path / 'pierwszy folder', tmp_path / 'drugi folder'
+    first_dir.mkdir()
+    second_dir.mkdir()
+    first, second = first_dir / 'pierwszy.mp4', second_dir / 'drugi.mp4'
+    shutil.copyfile(sample, first)
+    shutil.copyfile(sample, second)
+
+    page, _ = await asyncio.to_thread(read_page, server + '/?page=batch')
+    elements = elements_from_page(page)
+    client_id = re.search(r"'client_id': '([^']+)'", page).group(1)
+    sio = socketio.AsyncClient(reconnection=False)
+
+    @sio.on('update')
+    async def on_update(data):
+        for key, value in data.items():
+            if key == '_id': continue
+            if value is None: elements.pop(str(key), None)
+            else: elements[str(key)] = value
+
+    await sio.connect(server + '?client_id=' + client_id, socketio_path='/_nicegui_ws/socket.io',
+                      transports=['websocket'], headers={'Origin': server})
+    try:
+        assert await sio.call('handshake', {'client_id': client_id, 'document_id': uuid.uuid4().hex,
+                                            'tab_id': uuid.uuid4().hex, 'next_message_id': 0}, timeout=10)
+
+        async def event(label, kind, value=None):
+            if label == 'Zapisz w folderze pliku wejściowego':
+                element_id, element = next((int(k), v) for k, v in elements.items() if isinstance(v, dict)
+                                           and v.get('tag') == 'q-checkbox' and v.get('text') == label)
+                handler = next(e for e in element['events'] if e['type'] == kind)
+            else:
+                element_id, handler = find_element(elements, label, kind)
+            args = [] if kind == 'click' else [json.dumps(value)]
+            await sio.emit('event', {'client_id': client_id, 'id': element_id,
+                                     'listener_id': handler['listener_id'], 'args': args})
+
+        async def wait_until(predicate):
+            async with asyncio.timeout(30):
+                while not predicate(): await asyncio.sleep(.05)
+
+        def displayed(text):
+            return any(isinstance(value, dict) and value.get('text') == text for value in elements.values())
+
+        await event('Kodek wideo', 'update:modelValue', {'value': 1, 'label': 'Kopiuj bez rekompresji'})
+        await wait_until(lambda: find_element(elements, 'Szerokość (opcjonalnie)')[1]['props'].get('disable') is True)
+        await event('Kodek audio', 'update:modelValue', {'value': 1, 'label': 'Kopiuj bez rekompresji'})
+        await event('Pełne ścieżki — każda w osobnym wierszu', 'update:value', f'{first}\n{second}')
+        await event('Dodaj ścieżki', 'click')
+        await wait_until(lambda: displayed(first.name) and displayed(second.name))
+        await event('Folder wynikowy', 'update:value', str(tmp_path))
+        await event('Zapisz w folderze pliku wejściowego', 'update:modelValue', True)
+        await wait_until(lambda: find_element(elements, 'Folder wynikowy')[1]['props'].get('disable') is True)
+        await event('Podgląd komendy', 'click')
+        await wait_until(lambda: displayed('Podgląd polecenia FFmpeg'))
+        assert any(str(first_dir / 'podglad.mp4') in v.get('text', '') for v in elements.values() if isinstance(v, dict))
+        await event('Zamknij', 'click')
+        await event('Konwertuj', 'click')
+        await wait_until(lambda: sum(isinstance(v, dict) and v.get('text') == 'Zakończono' for v in elements.values()) == 2)
+        assert (first_dir / 'pierwszy_konwersja.mp4').stat().st_size > 0
+        assert (second_dir / 'drugi_konwersja.mp4').stat().st_size > 0
+        assert first.is_file() and second.is_file()
+        assert not list(tmp_path.glob('*_konwersja.mp4'))
+    finally:
+        await sio.disconnect()
+
+
+@pytest.mark.parametrize(('page', 'operation', 'output_format'), [
+    ('video', 'video', 'mp4'), ('audio', 'audio', 'mp3'), ('extract', 'extract', 'mp3'),
+    ('batch', 'video', 'mp4'), ('batch', 'audio', 'mp3'), ('batch', 'extract', 'mp3'),
+    ('tools', 'gif', 'mp4'), ('tools', 'frames', 'mp4'), ('tools', 'thumbnail', 'mp4'),
+])
+def test_same_directory_specs_for_converters(page, operation, output_format, tmp_path):
+    from app.ui import Interface
+
+    interface = Interface.__new__(Interface)
+    interface.page = page
+    interface.operation = interface.batch_operation = operation
+    interface.upload_dir = tmp_path / 'data' / 'uploads'
+    paths = [tmp_path / 'jeden' / 'pierwszy.mp4', tmp_path / 'dwa' / 'drugi.mp4']
+    interface.files = [{'path': str(path)} for path in paths]
+    interface.controls = {'format': SimpleNamespace(value=output_format),
+                          'output_same_as_source': SimpleNamespace(value=True),
+                          'output_dir': SimpleNamespace(value=str(tmp_path), enabled=False)}
+
+    specs = interface.specs()
+    assert [spec.output_dir for spec in specs] == [str(path.parent) for path in paths]
+    assert [spec.sources for spec in specs] == [[str(path)] for path in paths]
+
+    interface.controls['output_same_as_source'].value = False
+    interface.controls['output_dir'].enabled = True
+    assert [spec.output_dir for spec in interface.specs()] == [str(tmp_path), str(tmp_path)]
+
+
+@pytest.mark.parametrize(('operation', 'output_format'), [('merge_video', 'mp4'), ('merge_audio', 'mp3')])
+def test_merge_destination_uses_first_source(operation, output_format, tmp_path):
+    from app.ui import Interface
+
+    interface = Interface.__new__(Interface)
+    interface.page, interface.operation = 'tools', operation
+    interface.upload_dir = tmp_path / 'data' / 'uploads'
+    first = tmp_path / 'jeden' / 'pierwszy.mp4'
+    uploaded = interface.upload_dir / 'id' / 'drugi.mp4'
+    interface.files = [{'path': str(first)}, {'path': str(uploaded)}]
+    interface.controls = {'format': SimpleNamespace(value=output_format),
+                          'output_same_as_source': SimpleNamespace(value=True),
+                          'output_dir': SimpleNamespace(value=str(tmp_path), enabled=False)}
+
+    spec, = interface.specs()
+    assert spec.sources == [str(first), str(uploaded)] and spec.output_dir == str(first.parent)
+    interface.files.reverse()
+    with pytest.raises(ValueError, match='Nie można ustalić oryginalnego folderu'):
+        interface.specs()
+
+
+def test_batch_same_directory_rejects_browser_upload_before_creating_jobs(tmp_path):
+    from app.ui import Interface
+
+    interface = Interface.__new__(Interface)
+    interface.page, interface.batch_operation = 'batch', 'video'
+    interface.upload_dir = tmp_path / 'data' / 'uploads'
+    interface.files = [{'path': str(tmp_path / 'oryginał.mp4')},
+                       {'path': str(interface.upload_dir / 'id' / 'przesłany.mp4')}]
+    interface.controls = {'format': SimpleNamespace(value='mp4'),
+                          'output_same_as_source': SimpleNamespace(value=True),
+                          'output_dir': SimpleNamespace(value=str(tmp_path), enabled=False)}
+    with pytest.raises(ValueError, match='Nie można ustalić oryginalnego folderu'):
+        interface.specs()
 
 
 @pytest.mark.asyncio

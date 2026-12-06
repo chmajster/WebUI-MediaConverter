@@ -6,8 +6,8 @@ from pathlib import Path
 
 from .files import local_file
 from .media import HARDWARE, duration, encoder_capabilities, streams
-from .models import (AUDIO_ENCODERS, AUDIO_FORMATS, LOSSLESS_AUDIO, VIDEO_AUDIO,
-                     VIDEO_ENCODERS, VIDEO_FORMATS, ConversionSpec)
+from .models import (AUDIO_ENCODERS, AUDIO_FORMATS, LOSSLESS_AUDIO, MATROSKA_SUBTITLE_CODECS,
+                     TEXT_SUBTITLE_CODECS, VIDEO_AUDIO, VIDEO_ENCODERS, VIDEO_FORMATS, ConversionSpec)
 
 
 COPY_AUDIO = {
@@ -227,6 +227,21 @@ def build_command(ffmpeg: str, spec: ConversionSpec, media: list[dict], output: 
         if spec.format in ('mp4', 'm4v', 'mov'):
             args += ['-movflags', '+faststart']
         if spec.format == 'm4v': args += ['-f', 'mp4']
+    elif op == 'subtitles':
+        subtitle = selected_stream(source, 'subtitle', spec.subtitle_stream)
+        codec = subtitle.get('codec_name', '')
+        if spec.format == 'mks':
+            if codec not in MATROSKA_SUBTITLE_CODECS:
+                raise ValueError(f'Plik {Path(spec.sources[0]).name}, ścieżka #{spec.subtitle_stream}: nie można skopiować napisów {codec or "o nieznanym kodeku"} do pliku MKS. Wybierz format tekstowy, jeśli to napisy tekstowe.')
+            subtitle_encoder, muxer = 'copy', 'matroska'
+        else:
+            if codec not in TEXT_SUBTITLE_CODECS:
+                raise ValueError(f'Plik {Path(spec.sources[0]).name}, ścieżka #{spec.subtitle_stream} ({codec or "nieznany kodek"}): format tekstowy nie jest obsługiwany dla tego kodeka. Napisy obrazkowe wymagają rozpoznawania tekstu (OCR); wybierz MKS, jeśli kodek na to pozwala.')
+            subtitle_encoder, muxer = {'srt': ('srt', 'srt'), 'ass': ('ass', 'ass'),
+                                       'vtt': ('webvtt', 'webvtt')}[spec.format]
+            if subtitle_encoder not in available:
+                raise ValueError(f'Ta wersja FFmpeg nie zawiera enkodera napisów {subtitle_encoder}.')
+        args += ['-map', f'0:{subtitle["index"]}', '-c:s', subtitle_encoder, '-f', muxer]
     else:
         audio = selected_stream(source, 'audio', spec.audio_stream)
         args += ['-map', f'0:{audio["index"]}', '-vn']

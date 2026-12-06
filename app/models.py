@@ -35,11 +35,22 @@ AUDIO_ENCODERS = {'aac': 'aac', 'mp3': 'libmp3lame', 'opus': 'libopus',
                   'vorbis': 'libvorbis', 'flac': 'flac', 'ac3': 'ac3',
                   'alac': 'alac', 'pcm_s16le': 'pcm_s16le', 'wmav2': 'wmav2', 'mp2': 'mp2'}
 LOSSLESS_AUDIO = {'flac', 'wav', 'aiff', 'alac'}
+SUBTITLE_FORMATS = {'srt', 'ass', 'vtt', 'mks'}
+
+# FFmpeg cannot convert image-based subtitles to text without OCR.
+TEXT_SUBTITLE_CODECS = {
+    'ass', 'ssa', 'subrip', 'srt', 'mov_text', 'text', 'webvtt', 'jacosub',
+    'microdvd', 'mpl2', 'pjs', 'realtext', 'sami', 'stl', 'subviewer',
+    'subviewer1', 'vplayer', 'eia_608',
+}
+MATROSKA_SUBTITLE_CODECS = {
+    'ass', 'ssa', 'subrip', 'webvtt', 'hdmv_pgs_subtitle', 'dvd_subtitle', 'dvb_subtitle',
+}
 
 
 class ConversionSpec(BaseModel):
     sources: list[str] = Field(min_length=1, max_length=200)
-    operation: Literal['video', 'audio', 'extract', 'gif', 'merge_video', 'merge_audio', 'frames', 'thumbnail'] = 'video'
+    operation: Literal['video', 'audio', 'extract', 'subtitles', 'gif', 'merge_video', 'merge_audio', 'frames', 'thumbnail'] = 'video'
     format: str = 'mp4'
     output_dir: str
     video_codec: str = 'auto'
@@ -92,6 +103,11 @@ class ConversionSpec(BaseModel):
                 raise ValueError('Wybrany kodek audio nie jest obsługiwany przez ten kontener.')
         elif self.operation in ('audio', 'extract', 'merge_audio') and self.format not in AUDIO_FORMATS:
             raise ValueError('Nieobsługiwany format audio.')
+        elif self.operation == 'subtitles':
+            if self.format not in SUBTITLE_FORMATS:
+                raise ValueError('Nieobsługiwany format napisów.')
+            if self.subtitle_stream is None:
+                raise ValueError('Wybierz ścieżkę napisów do wyodrębnienia.')
         if self.operation in ('merge_video', 'merge_audio') and len(self.sources) < 2:
             raise ValueError('Łączenie wymaga co najmniej dwóch plików.')
         if self.operation not in ('merge_video', 'merge_audio') and len(self.sources) != 1:

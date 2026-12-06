@@ -28,6 +28,13 @@ def expected_duration(spec: ConversionSpec, media: list[dict]) -> float:
     return max(0.0, (total - spec.start) / spec.speed) if total else 0.0
 
 
+def output_stem(job: dict, spec: ConversionSpec) -> str:
+    stem = safe_stem(job['source'])
+    if spec.operation == 'subtitles':
+        return f'{stem}_napisy_{spec.subtitle_stream}'
+    return stem + ('_połączone' if len(spec.sources) > 1 else '_konwersja')
+
+
 class JobManager:
     def __init__(self, store: Store, data_dir: Path, ffmpeg: str | None, ffprobe: str | None,
                  encoders: set[str], hardware: dict):
@@ -64,7 +71,7 @@ class JobManager:
                 spec = ConversionSpec.model_validate(job['spec'])
                 if spec.keep_partial: continue
                 folder = output_directory(spec.output_dir)
-                stem = safe_stem(job['source']) + ('_połączone' if len(spec.sources) > 1 else '_konwersja')
+                stem = output_stem(job, spec)
                 (folder / f'.{stem}.{job["id"]}.częściowy.{spec.output_extension}').unlink(missing_ok=True)
             except (OSError, ValueError, KeyError):
                 pass
@@ -198,7 +205,7 @@ class JobManager:
         spec = ConversionSpec.model_validate(job['spec'])
         try:
             folder = output_directory(spec.output_dir)
-            stem = safe_stem(job['source']) + ('_połączone' if len(spec.sources) > 1 else '_konwersja')
+            stem = output_stem(job, spec)
             target = available_output(folder, stem, spec.output_extension)
         except Exception as exc:
             job.update(status='failed', error=str(exc), finished=now())

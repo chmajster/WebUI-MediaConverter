@@ -15,13 +15,15 @@ from .engine import display_command, select_video_encoder
 from .files import local_file, output_directory, safe_stem
 from .jobs import JobManager
 from .media import NO_WINDOW, duration, encoder_capabilities, encoder_names, detect_hardware, gpu_load, locate_binary, probe, streams
-from .models import AUDIO_ENCODERS, AUDIO_FORMATS, LOSSLESS_AUDIO, VIDEO_AUDIO, VIDEO_FORMATS, AppSettings, ConversionSpec
+from .models import (AUDIO_ENCODERS, AUDIO_FORMATS, LOSSLESS_AUDIO, TEXT_SUBTITLE_CODECS,
+                     VIDEO_AUDIO, VIDEO_FORMATS, AppSettings, ConversionSpec)
 from .presets import AUDIO_PRESETS, VIDEO_PRESETS
 
 
 PAGES = [
     ('dashboard', 'Dashboard', 'grid_view'), ('video', 'Konwerter wideo', 'movie'),
     ('audio', 'Konwerter audio', 'headphones'), ('extract', 'Wideo na audio', 'graphic_eq'),
+    ('subtitles', 'Wyodrębnij napisy', 'subtitles'),
     ('tools', 'Narzędzia multimedialne', 'auto_fix_high'), ('batch', 'Konwersja wsadowa', 'collections'),
     ('queue', 'Kolejka zadań', 'playlist_play'), ('history', 'Historia', 'history'),
     ('settings', 'Ustawienia', 'settings'),
@@ -161,7 +163,7 @@ class Interface:
         self.content.clear()
         with self.content:
             if page == 'dashboard': self.dashboard()
-            elif page in ('video', 'audio', 'extract', 'tools', 'batch'): self.editor()
+            elif page in ('video', 'audio', 'extract', 'subtitles', 'tools', 'batch'): self.editor()
             elif page in ('queue', 'history'): self.queue(page == 'history')
             else: self.settings_page()
 
@@ -251,13 +253,14 @@ class Interface:
                 PREVIEWS[token] = path
                 if self.manager.ffmpeg and streams(info, 'video'):
                     THUMBNAILS[token] = (self.manager.ffmpeg, self.manager.temp_dir / f'preview-{token}.jpg')
-                self.files.append({'path': path, 'info': info, 'token': token})
+                self.files.append({'path': path, 'info': info, 'token': token,
+                                   'subtitle_selection': {s['index'] for s in streams(info, 'subtitle')}})
                 count += 1
             except Exception as exc:
                 notify_error(exc)
         if count: ui.notify(f'Dodano pliki: {count}', type='positive')
         if skipped: ui.notify(f'Pominięto pliki już dodane lub dodawane: {skipped}', type='info')
-        if self.page in ('video', 'audio', 'extract', 'batch', 'tools'): self.files_view.refresh()
+        if self.page in ('video', 'audio', 'extract', 'subtitles', 'batch', 'tools'): self.files_view.refresh()
 
     async def add_local_paths(self, value: str):
         paths = [line for line in value.splitlines() if line.strip()]
@@ -334,11 +337,20 @@ class Interface:
             ui.button('Zamknij', on_click=dialog.close).classes('quiet-btn self-end')
         dialog.open()
 
+    @staticmethod
+    def select_subtitle(item: dict, index: int, selected: bool):
+        selection = item['subtitle_selection']
+        if selected:
+            selection.add(index)
+        else:
+            selection.discard(index)
+
     def editor(self):
         page = self.page
         title = NAMES[page]
         subtitle = {'video': 'Dopasuj format i jakość filmu do swoich potrzeb.', 'audio': 'Konwertuj dźwięk z zachowaniem pełnej kontroli nad jakością.',
                     'extract': 'Wyodrębnij dźwięk z filmu do wybranego formatu.',
+                    'subtitles': 'Zapisz osadzone w filmach ścieżki napisów jako osobne pliki.',
                     'tools': 'Kadry, miniatury, GIF-y i łączenie plików w jednym miejscu.',
                     'batch': 'Dodaj wiele plików i przetwórz je według wspólnych ustawień.'}[page]
         self.header('NOWE ZADANIE', title, subtitle)
@@ -363,7 +375,7 @@ class Interface:
                     with ui.element('div').classes('panel-head full'):
                         with ui.column().classes('gap-0'):
                             ui.label('Wybrane pliki').classes('panel-title')
-                            ui.label('Kliknij plik, aby zobaczyć podgląd i szczegóły.').classes('panel-subtitle')
+                            ui.label('Zaznacz ścieżki, które chcesz wyodrębnić.' if page == 'subtitles' else 'Kliknij plik, aby zobaczyć podgląd i szczegóły.').classes('panel-subtitle')
                         ui.button('Wyczyść', on_click=self.clear_files).props('flat dense').classes('text-btn')
                     @ui.refreshable
                     def files_view():
@@ -378,6 +390,17 @@ class Interface:
                                     ui.label(f"{bytes_text(info['size'])} · {time_text(duration(info))}").classes('activity-meta')
                                 ui.button(icon='info', on_click=lambda i=item: self.file_detail(i)).props('flat round dense').tooltip('Podgląd i informacje')
                                 ui.button(icon='close', on_click=lambda i=item: self.remove_file(i)).props('flat round dense').tooltip('Usuń z listy')
+                            if page == 'subtitles':
+                                subtitles = streams(info, 'subtitle')
+                                if not subtitles:
+                                    ui.label('Brak osadzonych napisów — plik zostanie pominięty.').classes('muted small q-ml-xl q-mb-sm')
+                                for stream in subtitles:
+                                    index = stream['index']
+                                    tags = stream.get('tags') or {}
+                                    label = f"#{index} · {tags.get('language') or 'nieznany język'} · {stream.get('codec_name') or 'nieznany kodek'}"
+                                    if tags.get('title'): label += f" · {tags['title']}"
+                                    ui.checkbox(label, value=index in item['subtitle_selection'],
+                                                on_change=lambda e, i=item, n=index: self.select_subtitle(i, n, e.value)).props('dense').classes('q-ml-xl')
                     self.files_view = files_view
                     files_view()
             with ui.element('div').classes('stack'):
@@ -393,12 +416,37 @@ class Interface:
         self.files.clear()
         self.files_view.refresh()
 
+    def output_controls(self):
+        c = self.controls
+        default_dir = self.manager.settings.output_dir or str(Path.home() / 'Videos')
+        if not Path(default_dir).is_dir(): default_dir = str(Path.home())
+        c['output_dir'] = ui.input('Folder wynikowy', value=default_dir).props('outlined dense').classes('full q-mt-md')
+        c['output_same_as_source'] = ui.checkbox('Zapisz w folderze pliku wejściowego')
+        c['output_dir'].bind_enabled_from(c['output_same_as_source'], 'value', backward=lambda value: not value)
+        hint = 'Dodaj pliki przez „Dodaj pliki według ścieżek lokalnych”, aby zapisać wyniki obok oryginałów.'
+        if self.current_operation() in ('merge_video', 'merge_audio'):
+            hint += ' Połączony plik zostanie zapisany w folderze pierwszego pliku z listy.'
+        ui.label(hint).classes('muted small').bind_visibility_from(c['output_same_as_source'], 'value')
+
     def editor_settings(self, page: str):
         self.controls = {}
         c = self.controls
         with ui.column().classes('panel full gap-0'):
-            ui.label('2. Ustawienia konwersji').classes('panel-title')
-            ui.label('Wybierz format wyjściowy i profil jakości.').classes('panel-subtitle q-mb-md')
+            ui.label('2. Ustawienia napisów' if page == 'subtitles' else '2. Ustawienia konwersji').classes('panel-title')
+            ui.label('Wybierz format i folder dla wyodrębnionych ścieżek.' if page == 'subtitles' else 'Wybierz format wyjściowy i profil jakości.').classes('panel-subtitle q-mb-md')
+            if page == 'subtitles':
+                c['format'] = ui.select({'auto': 'Automatycznie: SRT lub MKS', 'srt': 'SRT · napisy tekstowe',
+                                         'vtt': 'WebVTT · napisy tekstowe', 'ass': 'ASS · napisy tekstowe',
+                                         'mks': 'MKS · oryginalny kodek, jeśli obsługiwany'},
+                                        value='auto', label='Format wynikowy').props('outlined dense').classes('full')
+                ui.label('Tryb automatyczny zapisuje tekst jako SRT, a obsługiwane napisy obrazkowe jako MKS. Konwersja tekstu do SRT może zmienić formatowanie. Napisy obrazkowe wymagają OCR, aby uzyskać tekst.').classes('muted small q-mt-sm')
+                self.output_controls()
+                c['keep_partial'] = ui.checkbox('Zachowaj niekompletny plik po błędzie lub anulowaniu', value=self.manager.settings.keep_partial)
+                ui.separator().classes('q-my-md')
+                with ui.row().classes('full items-center justify-between'):
+                    ui.button('Podgląd komendy', icon='terminal', on_click=self.preview_command).props('flat').classes('text-btn')
+                    ui.button('Wyodrębnij zaznaczone', icon='arrow_forward', on_click=self.submit).classes('primary-btn')
+                return
             if page == 'tools':
                 choices = {'gif': 'Wideo → GIF', 'merge_video': 'Połącz wideo', 'merge_audio': 'Połącz audio',
                            'frames': 'Wyodrębnij klatki (ZIP)', 'thumbnail': 'Utwórz miniaturę'}
@@ -431,9 +479,7 @@ class Interface:
                     name = ui.input(placeholder='Nazwa własnego profilu').props('outlined dense').classes('col')
                     ui.button(icon='save', on_click=lambda: self.save_preset(name.value, is_video)).props('flat round dense').tooltip('Zapisz profil')
                     ui.button(icon='delete_outline', on_click=lambda: self.delete_preset(profile.value)).props('flat round dense').tooltip('Usuń własny profil')
-            default_dir = self.manager.settings.output_dir or str(Path.home() / 'Videos')
-            if not Path(default_dir).is_dir(): default_dir = str(Path.home())
-            c['output_dir'] = ui.input('Folder wynikowy', value=default_dir).props('outlined dense').classes('full q-mt-md')
+            self.output_controls()
             with ui.expansion('Ustawienia zaawansowane', icon='tune').classes('full'):
                 with ui.element('div').classes('form-grid full'):
                     if is_video:
@@ -576,7 +622,7 @@ class Interface:
 
     def save_preset(self, name: str, is_video: bool):
         try:
-            data = {k:v.value for k,v in self.controls.items() if v is not None and k not in ('output_dir', 'external_audio', 'external_subtitle')}
+            data = {k:v.value for k,v in self.controls.items() if v is not None and k not in ('output_dir', 'output_same_as_source', 'external_audio', 'external_subtitle')}
             data['_kind'] = 'video' if is_video else 'audio'
             self.manager.store.save_preset(name or '', data)
             ui.notify('Profil zapisano.', type='positive')
@@ -590,6 +636,13 @@ class Interface:
         ui.notify('Profil usunięto.', type='positive')
         self.navigate(self.page)
 
+    def source_output_directory(self, path: str) -> str:
+        source = Path(path)
+        if source.is_relative_to(self.upload_dir.resolve()):
+            raise ValueError(f'Nie można ustalić oryginalnego folderu pliku „{source.name}” dodanego przez przeglądarkę. '
+                             'Dodaj go przez „Dodaj pliki według ścieżek lokalnych” lub wybierz folder wynikowy.')
+        return str(source.parent)
+
     def specs(self) -> list[ConversionSpec]:
         if not self.files: raise ValueError('Najpierw dodaj co najmniej jeden plik.')
         op = self.current_operation()
@@ -597,10 +650,30 @@ class Interface:
         for name in ('external_audio', 'external_subtitle'):
             if not data.get(name): data.pop(name, None)
         data['operation'] = op
+        same_as_source = data.pop('output_same_as_source', False)
+        if op == 'subtitles':
+            output_format = data.pop('format', 'auto')
+            result = []
+            for item in self.files:
+                selected_streams = [stream for stream in streams(item['info'], 'subtitle')
+                                    if stream['index'] in item['subtitle_selection']]
+                if not selected_streams: continue
+                output_dir = self.source_output_directory(item['path']) if same_as_source else data['output_dir']
+                for stream in selected_streams:
+                    fmt = output_format
+                    if fmt == 'auto':
+                        fmt = 'srt' if stream.get('codec_name') in TEXT_SUBTITLE_CODECS else 'mks'
+                    result.append(ConversionSpec.model_validate({**data, 'format': fmt, 'sources': [item['path']], 'output_dir': output_dir,
+                                                                 'subtitle_stream': stream['index']}))
+            if not result:
+                raise ValueError('Nie wybrano ścieżek napisów. Sprawdź, czy dodane pliki zawierają napisy.')
+            return result
         if 'format' not in data: data['format'] = 'mp4'
         paths = [item['path'] for item in self.files]
         groups = [paths] if op in ('merge_video', 'merge_audio') else [[p] for p in paths]
-        return [ConversionSpec.model_validate({**data, 'sources':group}) for group in groups]
+        return [ConversionSpec.model_validate({**data, 'sources': group,
+                                               **({'output_dir': self.source_output_directory(group[0])} if same_as_source else {})})
+                for group in groups]
 
     async def preview_command(self):
         try:
@@ -648,7 +721,8 @@ class Interface:
                             with ui.element('div').classes('file-icon'): ui.icon('description')
                             with ui.column().classes('activity-main gap-0'):
                                 ui.label(job['source']).classes('file-name')
-                                ui.label(f"{job['input_format'].upper()} → {job['output_format'].upper()} · {job['id'][:8]}").classes('activity-meta')
+                                track = f" · napisy #{job['spec']['subtitle_stream']}" if job.get('spec', {}).get('operation') == 'subtitles' else ''
+                                ui.label(f"{job['input_format'].upper()} → {job['output_format'].upper()}{track} · {job['id'][:8]}").classes('activity-meta')
                             ui.label(STATUS.get(job['status'], job['status'])).classes(f"badge {job['status']}")
                         with ui.row().classes('full justify-between items-center small muted'):
                             percent = f'{progress:.1f}%' if progress is not None else 'nieznany'
